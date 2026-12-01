@@ -1,5 +1,6 @@
 ﻿// Attachment Tweaks -- tools for any attachment, as plugins\mt_plugin_AttachmentTweaks.dll: per-section
-// light control, the placement clipboard, decals on attachments and Cinematic-only light shadows (attachment_decals.hpp). Works on vanilla attachments; MoreAttachments' parts carry
+// light control, the placement clipboard, decals on attachments, Cinematic-only light shadows (attachment_decals.hpp)
+// and 100 attachments per vehicle instead of 20 (attachment_slots.hpp). Works on vanilla attachments; MoreAttachments' parts carry
 // the labelled sections it drives, and neither needs the other.
 //
 // An attachment can carry several light controls (MTLightControl, MTLightControl1,
@@ -105,6 +106,50 @@ static int oTitleText = -1, oTitleBlock = -1;
 static int toolLabels;
 static std::map<uintptr_t, Fitted> fitted;  // actor -> state
 static std::map<uintptr_t, std::string> labelCache;  // FText data ptr -> label (Conv_TextToString leaks a string)
+
+// 2026-12-01 (a player: "scaled down round lights disappear after I walk a few meters away"; fixed, tested). Not the draw distance:
+// attachment meshes carry 350-400 m (log 12:00). The game picks a mesh's LOD by its size on screen, so a scaled-down
+// part drops to its last LODs within metres, and car-part meshes' last LODs leave the small pieces (lamp glass) out.
+// Every static mesh of an attachment (actor class Attachment_*: the car's part component is not its ParentComponent or
+// Owner) is held at LOD 0 with SetForcedLodModel(1). Rechecked every scan, so a re-placed part is fixed again.
+namespace farcull {
+static uintptr_t cSM, cActor, fForce;
+static int oForced = -1, oMesh = -1, pLod = -1;
+static std::vector<Ref> todo;   // under lock: filled by the scan, emptied on the game thread
+static long long fixed;
+static bool resolve() {
+    cSM = api->find_object("Class", "StaticMeshComponent", "/Script/Engine");
+    cActor = api->find_object("Class", "Actor", "/Script/Engine");
+    fForce = api->find_object("Function", "SetForcedLodModel", "StaticMeshComponent");
+    oForced = off(cSM, "ForcedLodModel"); oMesh = off(cSM, "StaticMesh");
+    pLod = fForce ? off(fForce, "NewForcedLodModel") : -1;
+    bool ok = cSM && cActor && fForce && oForced >= 0 && oMesh >= 0 && pLod >= 0;
+    MT_LOG("attachment detail: %s", ok ? "attachment meshes stay at full detail at any distance" : "calls not found -- left as the game has it");
+    if (!ok) cSM = 0;
+    return ok;
+}
+// scan thread: a static mesh of an attachment actor not yet held at LOD 0
+static bool wants(uintptr_t o, uintptr_t k) {
+    if (!cSM || !api->is_a(k, cSM)) return false;
+    uintptr_t a = outerOf(o);
+    if (!a || !api->is_a(classOf(a), cActor)) return false;
+    static std::map<uintptr_t, char> isAtt;   // actor class -> named Attachment_* (scan thread only)
+    uintptr_t c = classOf(a);
+    auto it = isAtt.find(c);
+    if (it == isAtt.end()) it = isAtt.emplace(c, objName(c).rfind("Attachment_", 0) == 0 ? 1 : 0).first;
+    return it->second && get<int>(o + oForced) == 0;
+}
+static void pass() {   // game thread, under lock
+    for (auto& r : todo) {
+        if (!alive(r) || get<int>(r.ptr + oForced) != 0) continue;
+        alignas(16) unsigned char p[16] = {0};
+        *(int*)(p + pLod) = 1; api->process_event(r.ptr, fForce, p);
+        fixed++;
+    }
+    if (!todo.empty()) MT_LOG("attachment detail: %lld attachment meshes held at full detail", fixed);
+    todo.clear();
+}
+}  // namespace farcull
 
 // kind: 'm' mode, 'c' colour. seen: every colour on the actor's controls at click time --
 // the game keeps re-applying its own stored colour, so only a colour new since the click
@@ -607,6 +652,7 @@ static uintptr_t addTitle(uintptr_t window, uintptr_t box, const wchar_t* text) 
 
 static Ref refOf(uintptr_t o) { return {o ? get<int>(o + L().obj_index) : 0, o}; }
 #include "attachment_decals.hpp"
+#include "attachment_slots.hpp"
 
 // The placement window is caught as it is built (its Construct), not on the next 2 s scan: the scan was the delay.
 static std::mutex builtLock;
@@ -780,6 +826,7 @@ static void tick(void*) {
     }
     if (pending.kind && now - pending.at > 120000) pending = {};
     extras::pass();
+    farcull::pass();
     tickPlacement();
 
     SHORT ms = GetAsyncKeyState(VK_LBUTTON), es = GetAsyncKeyState(VK_RETURN);
@@ -919,12 +966,13 @@ static DWORD WINAPI run(LPVOID) {
     if (!api->wait_engine(INFINITE)) { MT_LOG("FAILED: no engine"); return 0; }
     if (!resolve()) { MT_LOG("FAILED: game layout changed -- plugin idle, lights behave as vanilla"); return 0; }
     extras::resolve(cVeh);
+    farcull::resolve();
     static const char* kConstruct[] = {"Construct"};
     if (cPlace) MT_LOG("placement window watch %s", api->watch_functions(kConstruct, 1, onBuilt, nullptr) ? "on" : "OFF -- scans only");
     CloseHandle(CreateThread(nullptr, 0, pump, nullptr, 0, nullptr));
     for (int pass = 0;; pass++) {
         if (pass % 60 == 0) {  // ~2 s: rescan buttons, menus and multi-light attachments
-            std::vector<Ref> b, l, pcs, pl, vs;
+            std::vector<Ref> b, l, pcs, pl, vs, cull;
             std::map<uintptr_t, std::vector<Ref>> ctls;
             std::map<uintptr_t, Ref> inters;
             for (int i = 0, n = api->num_objects(); i < n; i++) {
@@ -938,9 +986,11 @@ static DWORD WINAPI run(LPVOID) {
                 else if (api->is_a(k, cPC)) pcs.push_back({i, o});
                 else if (cPlace && api->is_a(k, cPlace)) pl.push_back({i, o});
                 else if (api->is_a(k, cVeh)) vs.push_back({i, o});
+                else if (farcull::wants(o, k)) cull.push_back({i, o});
             }
             std::lock_guard<std::mutex> g(lock);
             buttons.swap(b); lists.swap(l); controllers.swap(pcs); places.swap(pl); extras::cars.swap(vs);
+            farcull::todo.swap(cull);
             for (auto it = fitted.begin(); it != fitted.end();) it = alive(it->second.actor) ? std::next(it) : fitted.erase(it);
             for (auto& [actor, cs] : ctls) {
                 if (cs.size() < 2 || fitted.count(actor) || !inters.count(actor)) continue;
@@ -966,6 +1016,7 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     MoveFileW((gameDir() + L"attachment_lights.ini").c_str(), (gameDir() + L"more_attachments.ini").c_str());  // older names of it
     MoveFileW((gameDir() + L"moretuning.ini").c_str(), (gameDir() + L"more_attachments.ini").c_str());
     if (iniDisabled(L"attachment_tweaks.ini")) return 0;
+    attslots::start();   // before a save loads: it stores attachment slots by name
     CloseHandle(CreateThread(nullptr, 0, run, nullptr, 0, nullptr));
     return 0;
 }
