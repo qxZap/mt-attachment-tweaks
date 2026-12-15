@@ -14,13 +14,15 @@
 //      attachment, one more): at 237 they jump to 242 and run to 322.
 // Every site is found by a byte pattern and its shape checked before anything is written; if one site is missing or
 // ambiguous, nothing is patched (the game keeps its 20) and the log says so.
-// shortcut: single player / host / a server with the plugin. A vanilla peer has no names for 242+, and an enum
-// above 255 needs a 9th bit on the wire where the engine may have sized it for 8: untested in multiplayer.
+// shortcut: 100 slots in single player and when hosting; on someone else's server the enum goes back to 20 (setFull,
+// below), since its wire size has to match the server's. Players joining YOUR session need this plugin too.
 #pragma once
 #include <windows.h>
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+
+namespace stash { static void backupSaves(const char* why); }  // attachment_stash.hpp
 
 namespace attslots {
 using namespace mt;
@@ -211,6 +213,32 @@ static int patchCode() {
     return n;
 }
 
+// 2026-12-01: joining someone else's server lost the connection in the loading screen. Every part slot is replicated
+// as an EnumProperty of this enum, and the engine sends one with CeilLogTwo(max value) bits: 8 for vanilla's 241, 9 for
+// our 322, so from the first vehicle on the client read the server's stream out of step. While this client is
+// connected to a server (a net driver holding a ServerConnection; the connection's CleanUp clears it on leaving), the
+// enum is put back as vanilla has it, 20 slots; out of it, 100 again. A save only loads outside a server, so it always
+// sees the 100 names. The same while hosting with anyone joined (the wire must match theirs), automatic, no setting.
+static uintptr_t g_en, g_oldData, g_newData;
+static int32_t g_old[2], g_new[2];
+static volatile bool g_full = true;
+static void setFull(bool full) {   // any thread: two writes, each order keeps every state in between readable
+    if (!g_en || !g_newData || full == g_full) return;
+    if (!full) {
+        int32_t keep[2] = {g_old[0], g_new[1]};
+        wr(g_en + 0x48, keep, 8);                                   // first 242 of the new block: max 242, 8 bits
+        wr(g_en + 0x40, &g_oldData, 8);
+        wr(g_en + 0x48, g_old, 8);
+    } else {
+        int32_t keep[2] = {g_old[0], g_new[1]};
+        wr(g_en + 0x48, keep, 8);
+        wr(g_en + 0x40, &g_newData, 8);
+        wr(g_en + 0x48, g_new, 8);
+    }
+    g_full = full;
+    MT_LOG("attachment slots: %s", full ? "100 again (alone)" : "20 while others are in the session (their game knows 20: more would break the network data)");
+}
+
 static volatile bool g_enumDone;
 static void extendEnum(void*) {
     g_enumDone = true;
@@ -220,7 +248,7 @@ static void extendEnum(void*) {
     uintptr_t cdo = api->find_object("KismetStringLibrary", "Default__KismetStringLibrary", "/Script/Engine");
     if (!en || !fToName || !fPad || !cdo) { MT_LOG("attachment slots: enum not found (%d %d %d %d)", !!en, !!fToName, !!fPad, !!cdo); return; }
     uintptr_t data = get<uintptr_t>(en + 0x40); int num = get<int32_t>(en + 0x48);
-    if (num != 242 || get<int64_t>(data + 241 * 16 + 8) != 241 || fname(data + 236 * 16) != "EMTVehiclePartSlot::Attachment19") { MT_LOG("attachment slots: enum not the layout this was written for (num %d) -- left alone", num); return; }
+    if (num != 242 || get<int64_t>(data + 241 * 16 + 8) != 241 || fname(data + 236 * 16) != "EMTVehiclePartSlot::Attachment19") { MT_LOG("attachment slots: enum not the layout this was written for (num %d) -- left alone", num); stash::backupSaves("the slots could not be extended"); return; }
     int total = 241 + EXTRA + 1;                                   // the old entries without _MAX, the new ones, _MAX
     // A block the game's allocator owns: the buffer of a padded FString it builds, dropped, not freed.
     unsigned char b[0x40] = {0};
@@ -244,8 +272,10 @@ static void extendEnum(void*) {
     rd(data + 241 * 16, &all[(241 + EXTRA) * 16], 8);              // _MAX keeps its name
     int64_t mx = FIRST + EXTRA; memcpy(&all[(241 + EXTRA) * 16 + 8], &mx, 8);
     wr(nd, all.data(), all.size());
+    rd(en + 0x48, g_old, 8); g_oldData = data;                      // vanilla's, for setFull
     wr(en + 0x40, &nd, 8);                                          // then the pointer, then count and capacity together
     int32_t nm[2] = {total, total}; wr(en + 0x48, nm, 8);
+    g_new[0] = g_new[1] = total; g_newData = nd; g_en = en;
     MT_LOG("attachment slots: enum %d entries, %s = %lld .. %s = %lld, %s = %lld", total, fname(nd + 241 * 16).c_str(), get<int64_t>(nd + 241 * 16 + 8),
            fname(nd + (240 + EXTRA) * 16).c_str(), get<int64_t>(nd + (240 + EXTRA) * 16 + 8), fname(nd + (241 + EXTRA) * 16).c_str(), get<int64_t>(nd + (241 + EXTRA) * 16 + 8));
 }
@@ -254,7 +284,7 @@ static DWORD WINAPI slotsRun(LPVOID) {
     if (!api->wait_engine(600000)) return 0;
     int n = patchCode();
     MT_LOG("attachment slots: %d of %d sites patched", n, (int)(sizeof CHECKS / sizeof *CHECKS + sizeof LOOPS / sizeof *LOOPS) + 1);
-    if (!n) return 0;
+    if (!n) { stash::backupSaves("the slots could not be extended: a save written now keeps 20"); return 0; }
     while (!api->game_thread_ready()) Sleep(100);
     api->run_on_game_thread(extendEnum, nullptr);
     return 0;
@@ -262,7 +292,7 @@ static DWORD WINAPI slotsRun(LPVOID) {
 
 // Started from Attachment Tweaks' PluginInit. Needs api v6+ (patch_bytes, module_base): an older loader skips it.
 inline void start() {
-    if (api->size < offsetof(MtApi, module_base) + sizeof(void*) || !api->patch_bytes || !api->module_base) { MT_LOG("attachment slots: loader too old -- 20 slots"); return; }
+    if (api->size < offsetof(MtApi, module_base) + sizeof(void*) || !api->patch_bytes || !api->module_base) { MT_LOG("attachment slots: loader too old -- 20 slots"); stash::backupSaves("the slots could not be extended"); return; }
     CloseHandle(CreateThread(nullptr, 0, slotsRun, nullptr, 0, nullptr));
 }
 }  // namespace attslots

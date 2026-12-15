@@ -106,6 +106,7 @@ static int oTitleText = -1, oTitleBlock = -1;
 static int toolLabels;
 static std::map<uintptr_t, Fitted> fitted;  // actor -> state
 static std::map<uintptr_t, std::string> labelCache;  // FText data ptr -> label (Conv_TextToString leaks a string)
+static uintptr_t cNetDrv; static int oServerConn = -1, oClientConns = -1;   // attachment_slots.hpp setFull
 
 // 2026-12-01 (a player: "scaled down round lights disappear after I walk a few meters away"; fixed, tested). Not the draw distance:
 // attachment meshes carry 350-400 m (log 12:00). The game picks a mesh's LOD by its size on screen, so a scaled-down
@@ -653,6 +654,7 @@ static uintptr_t addTitle(uintptr_t window, uintptr_t box, const wchar_t* text) 
 static Ref refOf(uintptr_t o) { return {o ? get<int>(o + L().obj_index) : 0, o}; }
 #include "attachment_decals.hpp"
 #include "attachment_slots.hpp"
+#include "attachment_stash.hpp"
 
 // The placement window is caught as it is built (its Construct), not on the next 2 s scan: the scan was the delay.
 static std::mutex builtLock;
@@ -827,6 +829,7 @@ static void tick(void*) {
     if (pending.kind && now - pending.at > 120000) pending = {};
     extras::pass();
     farcull::pass();
+    stash::pass(extras::cars, attslots::g_full && attslots::g_newData);
     tickPlacement();
 
     SHORT ms = GetAsyncKeyState(VK_LBUTTON), es = GetAsyncKeyState(VK_RETURN);
@@ -967,12 +970,20 @@ static DWORD WINAPI run(LPVOID) {
     if (!resolve()) { MT_LOG("FAILED: game layout changed -- plugin idle, lights behave as vanilla"); return 0; }
     extras::resolve(cVeh);
     farcull::resolve();
+    stash::resolve(cVeh);
+    cNetDrv = api->find_object("Class", "NetDriver", "/Script/Engine");
+    oServerConn = cNetDrv ? off(cNetDrv, "ServerConnection") : -1;
+    if (oServerConn < 0) { cNetDrv = 0; MT_LOG("attachment slots: net driver not found -- 100 slots everywhere, servers without this plugin will drop you"); }
+    oClientConns = cNetDrv ? off(cNetDrv, "ClientConnections") : -1;
     static const char* kConstruct[] = {"Construct"};
     if (cPlace) MT_LOG("placement window watch %s", api->watch_functions(kConstruct, 1, onBuilt, nullptr) ? "on" : "OFF -- scans only");
     CloseHandle(CreateThread(nullptr, 0, pump, nullptr, 0, nullptr));
     for (int pass = 0;; pass++) {
         if (pass % 60 == 0) {  // ~2 s: rescan buttons, menus and multi-light attachments
             std::vector<Ref> b, l, pcs, pl, vs, cull;
+            // anyone else in the session (a server connection: we are a client; client connections: we host): the
+            // wire carries vanilla's 20 slots, whatever the others run, so nobody is dropped. Alone: 100.
+            bool onServer = false;
             std::map<uintptr_t, std::vector<Ref>> ctls;
             std::map<uintptr_t, Ref> inters;
             for (int i = 0, n = api->num_objects(); i < n; i++) {
@@ -986,11 +997,13 @@ static DWORD WINAPI run(LPVOID) {
                 else if (api->is_a(k, cPC)) pcs.push_back({i, o});
                 else if (cPlace && api->is_a(k, cPlace)) pl.push_back({i, o});
                 else if (api->is_a(k, cVeh)) vs.push_back({i, o});
+                else if (cNetDrv && api->is_a(k, cNetDrv)) onServer = onServer || get<uintptr_t>(o + oServerConn) != 0 || (oClientConns >= 0 && get<int32_t>(o + oClientConns + 8) > 0);
                 else if (farcull::wants(o, k)) cull.push_back({i, o});
             }
             std::lock_guard<std::mutex> g(lock);
             buttons.swap(b); lists.swap(l); controllers.swap(pcs); places.swap(pl); extras::cars.swap(vs);
             farcull::todo.swap(cull);
+            if (cNetDrv) attslots::setFull(!onServer);
             for (auto it = fitted.begin(); it != fitted.end();) it = alive(it->second.actor) ? std::next(it) : fitted.erase(it);
             for (auto& [actor, cs] : ctls) {
                 if (cs.size() < 2 || fitted.count(actor) || !inters.count(actor)) continue;

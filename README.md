@@ -11,7 +11,14 @@ Per-section light control on any attachment.
 Each labelled light section on an attachment gets its own Toggle, Mode and Color, stored per vehicle and slot.
 
 - **Placement clipboard**: COPY / PASTE / MIRROR the position, rotation and scale rows in the placement window.
-- **100 attachment slots** instead of the game's 20.
+- **100 attachment slots** instead of the game's 20 when you play alone. With anyone else in the session (a server,
+  or players joining you) it switches to the game's 20 by itself: the slot enum's network size has to match theirs,
+  or the connection drops in the loading screen.
+- **Attachment stash** (2026-12-15): a save written without the 100 slots (plugin off, or a game update it refuses)
+  takes every attachment past the 20th off its vehicle. The plugin keeps them in
+  `SaveGames\AttachmentStash.txt` and, once it runs again, marks them installed on the vehicle in the player's own
+  part list (`MTPlayerDataSubsystem`) and puts them back: they are there from the vehicle's next spawn and saved.
+  The save folder is copied to `SaveGames_AttachmentTweaks_<date>` first.
 - **Full detail at any distance** (2026-12-01): the game picks a mesh's detail level by its size on screen, so a
   scaled-down attachment dropped to its simplest versions within metres, and car-part meshes leave small pieces (lamp
   glass) out of those: small round lights vanished a few steps away. Every attachment's mesh is now held at full
