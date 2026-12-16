@@ -24,6 +24,12 @@ Each labelled light section on an attachment gets its own Toggle, Mode and Color
   glass) out of those: small round lights vanished a few steps away. Every attachment's mesh is now held at full
   detail (`SetForcedLodModel`).
 
+- **Attachments on attachments** (2026-12-17): the placement window only accepted a part touching the car itself, so
+  one built onto another attachment stayed red. The car's component list it tests against now also holds every
+  attachment's components (`MTVehicle.AttachmentPartsComponents` -> child actor); a part in mid-air stays red.
+  `[Placement] AttachToAttachments` (default 1), read live.
+- **Wider position sliders** (2026-12-17): the three position rows reach `[Placement] RangeMultiplier` (default 3)
+  times the game's range.
 Settings: `Binaries\Win64\plugins\attachment_tweaks.ini`.
 
 ## Install

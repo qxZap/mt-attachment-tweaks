@@ -1,4 +1,4 @@
-﻿// Attachment Tweaks -- tools for any attachment, as plugins\mt_plugin_AttachmentTweaks.dll: per-section
+// Attachment Tweaks -- tools for any attachment, as plugins\mt_plugin_AttachmentTweaks.dll: per-section
 // light control, the placement clipboard, decals on attachments, Cinematic-only light shadows (attachment_decals.hpp)
 // and 100 attachments per vehicle instead of 20 (attachment_slots.hpp). Works on vanilla attachments; MoreAttachments' parts carry
 // the labelled sections it drives, and neither needs the other.
@@ -656,6 +656,69 @@ static Ref refOf(uintptr_t o) { return {o ? get<int>(o + L().obj_index) : 0, o};
 #include "attachment_slots.hpp"
 #include "attachment_stash.hpp"
 
+// ---- Attachments on attachments (2026-12-16, the user: "as long as meshes connect, no more red not allowed") ----
+// The placement window's tick marks a part invalid (red, Save greyed) unless one of its primitives touches one of the
+// car's. The car's list is AActor::GetComponents<UPrimitiveComponent> on the vehicle alone, so a part touching only
+// another attachment stays red. Both calls that fill that list are redirected here: the vehicle's own components,
+// then each attachment's (MTVehicle.AttachmentPartsComponents -> ChildActor). The game's loop already skips the
+// placed part's own components, and its touch test is unchanged: a part in mid-air stays red.
+using GetComps = void(__fastcall*)(uintptr_t actor, void* cls, void* arr);
+static GetComps compsOrig[2];
+static int oAttParts = -1, oChildActor = -1;
+static volatile bool attOn = true;  // [Placement] AttachToAttachments, read live (tickPlacement) to compare a spot both ways
+static void addAttached(GetComps orig, uintptr_t actor, void* cls, void* arr) {
+    orig(actor, cls, arr);
+    if (!attOn || oAttParts < 0 || !actor || !api->is_a(classOf(actor), cVeh)) return;
+    int own = get<int>((uintptr_t)arr + 0xc8);  // the TArray<.., TInlineAllocator<24>>'s Num (the game's rbp+0x208)
+    uintptr_t data = get<uintptr_t>(actor + oAttParts);
+    int n = get<int>(actor + oAttParts + 8), kids = 0;
+    for (int i = 0; data && i < n && i < 256; i++) {
+        uintptr_t comp = get<uintptr_t>(data + 8 * i);
+        uintptr_t child = comp ? get<uintptr_t>(comp + oChildActor) : 0;
+        if (child && child != actor) { orig(child, cls, arr); kids++; }
+    }
+    static int lastOwn = -1, lastAll = -1;
+    int all = get<int>((uintptr_t)arr + 0xc8);
+    if (own != lastOwn || all != lastAll) {
+        MT_LOG("placement: the car's %d parts + %d from %d attachments", own, all - own, kids);
+        lastOwn = own; lastAll = all;
+    }
+}
+static void __fastcall compsHook0(uintptr_t a, void* c, void* r) { addAttached(compsOrig[0], a, c, r); }
+static void __fastcall compsHook1(uintptr_t a, void* c, void* r) { addAttached(compsOrig[1], a, c, r); }
+static void attachOnAttachments() {
+    attOn = iniInt(L"attachment_tweaks.ini", L"Placement", L"AttachToAttachments", 1) != 0;  // hooked either way: switchable live
+    oAttParts = off(cVeh, "AttachmentPartsComponents");
+    oChildActor = off(api->find_object("Class", "ChildActorComponent", "/Script/Engine"), "ChildActor");
+    // the vehicle's list: lea r8,[rbp+0x140]; mov rcx,rsi; lea rdx,[rsp+0x50]; call GetComponents -- the two branches
+    const char* sigs[2] = {"4C 8D 85 40 01 00 00 48 8B CE 48 8D 54 24 50 E8 ?? ?? ?? ?? EB 2A",
+                           "4C 8D 85 40 01 00 00 48 8B CE 48 8D 54 24 50 E8 ?? ?? ?? ?? 33 F6 C7 44 24 78 02 00 00 00"};
+    uintptr_t at[2];
+    for (int s = 0; s < 2; s++) {
+        auto m = find_sig(sigs[s]);
+        if (m.size() != 1 || oAttParts < 0 || oChildActor < 0) {
+            MT_LOG("attachments on attachments: not on this build (%d matches, offsets %d/%d)", (int)m.size(), oAttParts, oChildActor);
+            return;
+        }
+        at[s] = m[0] + 15;
+    }
+    uint8_t* stub = nullptr;
+    for (uintptr_t q = (at[0] & ~(uintptr_t)0xFFFF) - 0x10000; at[0] - q < 0x70000000 && !stub; q -= 0x10000)
+        stub = (uint8_t*)VirtualAlloc((void*)q, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub) { MT_LOG("attachments on attachments: no memory by the exe"); return; }
+    void* hooks[2] = {(void*)compsHook0, (void*)compsHook1};
+    for (int s = 0; s < 2; s++) {
+        compsOrig[s] = (GetComps)(at[s] + 5 + get<int>(at[s] + 1));
+        uint8_t* p = stub + 16 * s;  // mov rax, hook; jmp rax
+        p[0] = 0x48; p[1] = 0xB8; memcpy(p + 2, &hooks[s], 8); p[10] = 0xFF; p[11] = 0xE0;
+        uint8_t call[5] = {0xE8};
+        int rel = (int)((uintptr_t)p - (at[s] + 5));
+        memcpy(call + 1, &rel, 4);
+        if (!api->patch_bytes(at[s], call, 5)) { MT_LOG("attachments on attachments: patch refused"); return; }
+    }
+    MT_LOG("attachments on attachments: hooked, %s ([Placement] AttachToAttachments, read live)", attOn ? "on" : "off");
+}
+
 // The placement window is caught as it is built (its Construct), not on the next 2 s scan: the scan was the delay.
 static std::mutex builtLock;
 static std::vector<Ref> built;
@@ -713,7 +776,32 @@ static void tickPlacement() {
     placing = {};
     for (auto& r : places)
         if (alive(r) && get<uintptr_t>(r.ptr + oPlaceAttachment) && callBool(r.ptr, fWidgetVisible)) { placing = r; break; }
+    static DWORD iniAt;
+    static float rangeMul = 3;
+    if ((int)(GetTickCount() - iniAt) >= 0) {
+        iniAt = GetTickCount() + 2000;
+        bool on = iniInt(L"attachment_tweaks.ini", L"Placement", L"AttachToAttachments", 1) != 0;
+        if (on != attOn) { attOn = on; MT_LOG("attachments on attachments: %s", on ? "on" : "off"); }
+        rangeMul = (float)iniInt(L"attachment_tweaks.ini", L"Placement", L"RangeMultiplier", 3);
+        if (rangeMul < 1) rangeMul = 1;
+    }
     if (!placing.ptr) return;
+    // Wider position rows (12-17, the user: "widen the slider range ... ideally multiply it"): min/max sit just before
+    // the value (min, max, step, value), set by the game when the window fills; redone whenever the game sets them again.
+    static uintptr_t widened[3]; static float wideMax[3];
+    for (int i = 0; i < 3 && oSpinValue >= 0xc; i++) {
+        uintptr_t row = get<uintptr_t>(placing.ptr + oPlaceRows[i]);
+        uintptr_t spin = row ? get<uintptr_t>(row + oRowSpin) : 0;
+        if (!spin) continue;
+        float mn = get<float>(spin + oSpinValue - 0xc), mx = get<float>(spin + oSpinValue - 8);
+        if (spin == widened[i] && mx == wideMax[i]) continue;
+        if (!(mx > mn) || mx - mn > 1e6f) continue;
+        float nmn = mn * rangeMul, nmx = mx * rangeMul;
+        api->write(spin + oSpinValue - 0xc, &nmn, 4);
+        api->write(spin + oSpinValue - 8, &nmx, 4);
+        widened[i] = spin; wideMax[i] = nmx;
+        MT_LOG("%s: range %g..%g -> %g..%g", kPlaceRows[i], mn, mx, nmn, nmx);
+    }
     if (toolsIn != placing.ptr || !alive(tools[0])) addTools(placing.ptr);
     static unsigned beat;
     if (toolLabels > 0 || ++beat % 30 == 0) {  // and now and then after, should anything put the old text back
@@ -923,6 +1011,7 @@ static bool resolve() {
         cPlace = 0;
         MT_LOG("placement window left alone: no COPY/PASTE (%d, %d matches)", (int)range.size(), (int)value.size());
     }
+    attachOnAttachments();
     {  // the car's customisation list, where the settings are kept
         uintptr_t sCustom = api->find_object("ScriptStruct", "MTVehicleCustomization", "/Script/MotorTown");
         uintptr_t sColor = api->find_object("ScriptStruct", "MTVehicleCustomizationColor", "/Script/MotorTown");
