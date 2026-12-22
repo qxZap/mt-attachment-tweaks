@@ -1,4 +1,4 @@
-// Attachment Tweaks -- tools for any attachment, as plugins\mt_plugin_AttachmentTweaks.dll: per-section
+﻿// Attachment Tweaks -- tools for any attachment, as plugins\mt_plugin_AttachmentTweaks.dll: per-section
 // light control, the placement clipboard, decals on attachments, Cinematic-only light shadows (attachment_decals.hpp)
 // and 100 attachments per vehicle instead of 20 (attachment_slots.hpp). Works on vanilla attachments; MoreAttachments' parts carry
 // the labelled sections it drives, and neither needs the other.
@@ -690,9 +690,10 @@ static void attachOnAttachments() {
     attOn = iniInt(L"attachment_tweaks.ini", L"Placement", L"AttachToAttachments", 1) != 0;  // hooked either way: switchable live
     oAttParts = off(cVeh, "AttachmentPartsComponents");
     oChildActor = off(api->find_object("Class", "ChildActorComponent", "/Script/Engine"), "ChildActor");
-    // the vehicle's list: lea r8,[rbp+0x140]; mov rcx,rsi; lea rdx,[rsp+0x50]; call GetComponents -- the two branches
-    const char* sigs[2] = {"4C 8D 85 40 01 00 00 48 8B CE 48 8D 54 24 50 E8 ?? ?? ?? ?? EB 2A",
-                           "4C 8D 85 40 01 00 00 48 8B CE 48 8D 54 24 50 E8 ?? ?? ?? ?? 33 F6 C7 44 24 78 02 00 00 00"};
+    // the vehicle's list: lea r8,[rbp+0x140]; mov rcx,r14 (rsi on 0.7.20); lea rdx,[rsp+0x50]; call GetComponents -- the two
+    // branches (0.7.21 exe+5e78735 / +5e78761, same function as 0.7.20's 586e7c6 / 586e7f2; Num still at rbp+0x208)
+    const char* sigs[2] = {"4C 8D 85 40 01 00 00 49 8B CE 48 8D 54 24 50 E8 ?? ?? ?? ?? EB 2A",
+                           "4C 8D 85 40 01 00 00 49 8B CE 48 8D 54 24 50 E8 ?? ?? ?? ?? 45 33 F6 C7 44 24 78 02 00 00 00"};
     uintptr_t at[2];
     for (int s = 0; s < 2; s++) {
         auto m = find_sig(sigs[s]);
@@ -1007,6 +1008,8 @@ static bool resolve() {
     if (canPlace && range.size() == 1 && value.size() == 1) {
         spinSet = (decltype(spinSet))value[0];
         oSpinValue = get<int>(range[0] + 57);  // the fourth store: value = min
+        MT_LOG("placement window: COPY/PASTE hooked (spin range exe+%llx, value exe+%llx, value +%x)",
+               (unsigned long long)(range[0] - (api->module_base ? api->module_base() : 0)), (unsigned long long)(value[0] - (api->module_base ? api->module_base() : 0)), oSpinValue);
     } else {
         cPlace = 0;
         MT_LOG("placement window left alone: no COPY/PASTE (%d, %d matches)", (int)range.size(), (int)value.size());

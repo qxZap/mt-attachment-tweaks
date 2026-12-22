@@ -192,6 +192,64 @@ static bool follow(Part& p) {
 
 static void rebake(uintptr_t car) { api->process_event(car, fRepCustom, nullptr); }
 
+// Dirt (2026-12-22, the user: "ensure the attachments collect dirt"). The game's dirt (0.7.20) writes the scalar
+// DirtAmount into the car's own exterior materials (cvar mh.vehicle.dirt.allMaterials: every car material that has the
+// parameter); an attachment is a child actor, so it stays clean. Here every visible mesh of an attachment (and its decal
+// copy on the car) gets the car's NetLC_VehicleState.DirtAmount (replicated, so each machine copies its own), or
+// mh.vehicle.dirt.override when that is set (the game's client-local test force). Materials without the parameter
+// (MoreAttachments' M_PaintableMetal paint slot) cannot show it: that needs a material change, not this.
+// Written only when it moved 0.01, or every 20 s (a repaint may swap the materials), and only for cars within 150 m.
+static uintptr_t fDirtC, fLocC, fCvarF;
+static int oStateC = -1, oDirtC = -1, pDirtName = -1, pDirtVal = -1, pCvarName = -1, pCvarRet = -1, pLocRet = -1;
+static bool dirtOn;
+static uint64_t nDirt;
+struct Dirt { float v; DWORD at; };
+static std::map<uintptr_t, Dirt> dirtSet;   // attachment actor -> DirtAmount last written
+
+static bool loc(uintptr_t a, double* out) {
+    if (!a) return false;
+    alignas(16) unsigned char p[0x20] = {0};
+    api->process_event(a, fLocC, p);
+    memcpy(out, p + pLocRet, 24);
+    return true;
+}
+static float carDirt(uintptr_t v) {
+    float d = get<float>(v + oStateC + oDirtC);
+    struct { const wchar_t* data; int num, max; } in = {L"mh.vehicle.dirt.override", 25, 25};
+    unsigned char p[0x40] = {0};
+    memcpy(p + pCvarName, &in, sizeof in);
+    api->process_event(sysCDO, fCvarF, p);
+    float o = -1; memcpy(&o, p + pCvarRet, 4);
+    if (o > 0) d = o;   // > 0, not >= 0: a missing cvar reads 0, and must not wash every attachment
+    return d < 0 ? 0 : d > 1 ? 1 : d;
+}
+static void dirtMesh(uintptr_t c, float d) {
+    unsigned char p[0x20] = {0};
+    memcpy(p + pDirtName, &nDirt, 8); memcpy(p + pDirtVal, &d, 4);
+    api->process_event(c, fDirtC, p);
+}
+static void dirtCar(uintptr_t car, const std::vector<uintptr_t>& actors, const double* me, DWORD now) {
+    float d = carDirt(car);
+    bool due = false;
+    for (uintptr_t a : actors) {
+        auto it = dirtSet.find(a);
+        due |= it == dirtSet.end() ? d >= 0.005f : fabsf(it->second.v - d) >= 0.01f || now - it->second.at > 20000;
+    }
+    double at[3];
+    if (!due || !me || !loc(car, at)) return;
+    double dx = at[0] - me[0], dy = at[1] - me[1], dz = at[2] - me[2];
+    if (dx * dx + dy * dy + dz * dz > 15000.0 * 15000.0) return;
+    for (uintptr_t a : actors) {
+        int meshes = 0;
+        for (uintptr_t s : comps(a, cSmc)) if (visible(s)) { dirtMesh(s, d); meshes++; }
+        auto it = parts.find(a);
+        if (it != parts.end()) for (auto& k : it->second.copies) if (alive(k.prx)) { dirtMesh(k.prx.ptr, d); meshes++; }
+        bool first = !dirtSet.count(a);
+        dirtSet[a] = {d, now};
+        if (first) MT_LOG("dirt: %.2f onto %s (%d meshes)", d, objName(classOf(a)).c_str(), meshes);
+    }
+}
+
 static void shadow(uintptr_t actor, bool on) {
     for (uintptr_t cls : {cSpot, cRect}) {
         if (!cls) continue;
@@ -213,15 +271,23 @@ static void pass() {
     int q = shadowsOn ? cvar(L"sg.ShadowQuality") : -1;
     bool cinematic = q >= 4;
     std::set<uintptr_t> seen;
+    if (dirtOn && !nDirt) {
+        if (fToName && pNameRet > 0) nDirt = nameOf("DirtAmount");
+        if (!nDirt) { dirtOn = false; MT_LOG("dirt on attachments OFF: no name for DirtAmount"); }
+    }
+    double me[3];
+    bool haveMe = dirtOn && loc(localPawn(), me);
     for (auto& v : cars) {
         if (!alive(v) || get<long long>(v.ptr + oVehIdC) <= 0) continue;  // the garage's preview copy: built and torn down by the UI
         Arr a = get<Arr>(v.ptr + oParts);
         bool bake = false;
-        for (int i = 0; a.data && i < a.num && i < 64; i++) {
+        std::vector<uintptr_t> onCar;
+        for (int i = 0; a.data && i < a.num && i < 128; i++) {
             uintptr_t c = get<uintptr_t>(a.data + 8ull * i);
             uintptr_t actor = c ? get<uintptr_t>(c + oChild) : 0;
             if (!actor) continue;
             seen.insert(actor);
+            onCar.push_back(actor);
             if (shadowsOn && q >= 0) shadow(actor, cinematic);
             if (!decalsOn) continue;
             auto it = parts.find(actor);
@@ -236,7 +302,9 @@ static void pass() {
             }
         }
         if (bake) rebake(v.ptr);
+        if (dirtOn && !onCar.empty()) dirtCar(v.ptr, onCar, haveMe ? me : nullptr, now);
     }
+    for (auto it = dirtSet.begin(); it != dirtSet.end();) it = seen.count(it->first) ? std::next(it) : dirtSet.erase(it);
     for (auto it = parts.begin(); it != parts.end();) {  // uninstalled: its copies go, the car re-bakes
         if (alive(it->second.actor) && seen.count(it->first)) { ++it; continue; }
         bool any = false;
@@ -287,8 +355,20 @@ static bool resolve(uintptr_t veh) {
     if (!(common && cMI && fAddC && fFinishC && fSetMeshC && fMobC && fAttachC && fVisC && fIsVisC && fCollC && fSetMatC && fGetMatC
           && fNumMatC && fSlotsC && fDestroyC && fRepCustom && fPadC && strCDO && oDecalNames >= 0 && oMesh >= 0 && oParentMat >= 0))
         decalsOn = false;
-    MT_LOG("decals on attachments %s, attachment light shadows %s", decalsOn ? "on" : "OFF", shadowsOn ? "on Cinematic only" : "left as they are");
-    return decalsOn || shadowsOn;
+    dirtOn = iniInt(L"attachment_tweaks.ini", L"Dirt", L"Enabled", 1) != 0;
+    fDirtC = api->find_object("Function", "SetScalarParameterValueOnMaterials", "PrimitiveComponent");
+    fLocC = api->find_object("Function", "K2_GetActorLocation", "Actor");
+    fCvarF = api->find_object("Function", "GetConsoleVariableFloatValue", "KismetSystemLibrary");
+    oStateC = off(veh, "NetLC_VehicleState");
+    oDirtC = off(api->find_object("ScriptStruct", "MTVehicleState", "/Script/MotorTown"), "DirtAmount");
+    pDirtName = fDirtC ? off(fDirtC, "ParameterName") : -1; pDirtVal = fDirtC ? off(fDirtC, "ParameterValue") : -1;
+    pCvarName = fCvarF ? off(fCvarF, "VariableName") : -1; pCvarRet = fCvarF ? off(fCvarF, "ReturnValue") : -1;
+    pLocRet = fLocC ? off(fLocC, "ReturnValue") : -1;
+    if (!(common && fIsVisC && sysCDO && oStateC >= 0 && oDirtC >= 0 && pDirtName >= 0 && pDirtVal >= 0 && pCvarName >= 0 && pCvarRet >= 0 && pLocRet >= 0))
+        dirtOn = false;
+    MT_LOG("decals on attachments %s, attachment light shadows %s, dirt on attachments %s", decalsOn ? "on" : "OFF",
+           shadowsOn ? "on Cinematic only" : "left as they are", dirtOn ? "on" : "OFF");
+    return decalsOn || shadowsOn || dirtOn;
 }
 
 }  // namespace extras

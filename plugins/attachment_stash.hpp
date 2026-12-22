@@ -2,7 +2,7 @@
 //
 // A save written without the 100 slots (the plugin removed or off, or a game update the slot patch refuses) takes every
 // attachment past the 20th off its car: the part stays owned, uninstalled (the user's 9 on 12-01, found in the owned list
-// on 12-15). So while the slots are extended, each car's parts in the new slots (242..321) are copied to
+// on 12-15). So while the slots are extended, each car's parts in the new slots (FIRST.., 243.. since 0.7.21) are copied to
 // SaveGames\AttachmentStash.txt, by Net_VehicleId. When a car turns up with slots empty that its stash entry fills, those
 // parts are marked installed on it again in the player's owned-parts list (own(), below) and put on the car (the player
 // controller's ServerSetVehicleParts). The car on the road may drop them again; every spawn after has them, and they save.
@@ -111,23 +111,30 @@ static bool parse(const std::string& line, Part& p) {
     return !in.fail() && p.slot >= attslots::FIRST && p.slot < attslots::FIRST + attslots::EXTRA;
 }
 
-static std::map<int64_t, std::vector<std::string>> kept;   // vehicle id -> its parts in slots 242.., as lines
+static std::map<int64_t, std::vector<std::string>> kept;   // vehicle id -> its parts in slots FIRST.., as lines
 static bool loaded;
 static std::wstring file() { return savesDir() + L"\\AttachmentStash.txt"; }
 static void load() {
     loaded = true;
     FILE* fp = nullptr; if (_wfopen_s(&fp, file().c_str(), L"rb") || !fp) return;
     char buf[65536]; int64_t vid = 0; size_t n = 0;
+    int shift = attslots::FIRST - 242;   // a file without "# first=" is 0.7.20's: Attachment20 was slot 242 there
     while (fgets(buf, sizeof buf, fp)) {
         std::string l(buf); while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
         if (l.rfind("V ", 0) == 0) vid = _strtoi64(l.c_str() + 2, nullptr, 10);
-        else if (l.rfind("P ", 0) == 0 && vid > 0) { kept[vid].push_back(l.substr(2)); n++; }
+        else if (l.rfind("# first=", 0) == 0) shift = attslots::FIRST - atoi(l.c_str() + 8);
+        else if (l.rfind("P ", 0) == 0 && vid > 0) {   // the slot is the line's first number
+            std::string p = l.substr(2); size_t sp = p.find(' ');
+            if (shift && sp != std::string::npos) p = std::to_string(atoi(p.c_str()) + shift) + p.substr(sp);
+            kept[vid].push_back(p); n++;
+        }
     }
     fclose(fp);
-    MT_LOG("attachment stash: %d cars, %d attachments past the 20th on file", (int)kept.size(), (int)n);
+    MT_LOG("attachment stash: %d cars, %d attachments past the 20th on file%s", (int)kept.size(), (int)n, shift ? " (0.7.20 slot numbers, moved to 0.7.21's)" : "");
 }
 static void write() {
-    std::string out = "# Attachment Tweaks: attachments 21..100 per car (V vehicle id, P one part). Put back if a save lost them.\n";
+    std::string out = "# Attachment Tweaks: attachments 21..100 per car (V vehicle id, P one part). Put back if a save lost them.\n"
+                      "# first=" + std::to_string(attslots::FIRST) + "\n";   // the slot number of Attachment20 (it moved with 0.7.21)
     for (auto& [vid, ls] : kept) { out += "V " + std::to_string(vid) + "\n"; for (auto& l : ls) out += "P " + l + "\n"; }
     std::wstring tmp = file() + L".tmp";
     FILE* fp = nullptr; if (_wfopen_s(&fp, tmp.c_str(), L"wb") || !fp) return;
@@ -144,13 +151,14 @@ static uint64_t nameOf(const std::string& s) {
 
 // The owned-parts list (12-15). A part on a car but missing from the player's own part list is taken off the car again
 // within 2 s, natively, and is never saved. That list is native, in MTPlayerDataSubsystem (no reflected fields; read off
-// the exe's add-vehicle code, 557d270): +0x520 TArray of vehicles (288 bytes, ID first), +0x530 TArray of parts, 120 bytes
+// the exe's add-vehicle code, 0.7.20 557d270): +0x538 TArray of vehicles (288 bytes, ID first; 0x520 on 0.7.20), +0x548 TArray
+// of parts (0x530 on 0.7.20; 0.7.21 exe+5b2ed08 / 5b41c99 read it with stride 0x78 and InstalledVehicleId at +0x18), 120 bytes
 // as MTPlayerDataVehiclePart (ID 0, Key 8, Slot 16, InstalledVehicleId 24, Damage 32, Float 40, Int64 56, String 72,
-// Vector 88, ItemInventory 104). Checked before any write: every part on the car with a slot under 242 must be in it with
+// Vector 88, ItemInventory 104). Checked before any write: every part on the car with a slot under FIRST must be in it with
 // its ID, slot and this car's ID. Memory is the game's own (the buffer of an FString its RightPad builds), so the game can
 // free or grow it later; the old buffer is left, not freed.
-// shortcut: offsets are this exe's (0.7.20, 11-16 build); after a game update the check fails and nothing is written.
-static const int PD_PARTS = 0x530, PD_SIZE = 120, PD_ID = 0, PD_KEY = 8, PD_SLOT = 16, PD_CAR = 24, PD_DMG = 32, PD_F = 40, PD_I = 56, PD_S = 72, PD_V = 88;
+// shortcut: offsets are this exe's (0.7.21, 2026-12-22 build); after a game update the check fails and nothing is written.
+static const int PD_PARTS = 0x548, PD_SIZE = 120, PD_ID = 0, PD_KEY = 8, PD_SLOT = 16, PD_CAR = 24, PD_DMG = 32, PD_F = 40, PD_I = 56, PD_S = 72, PD_V = 88;
 static uintptr_t cPD, fPad; static int padSrc = -1, padN = -1, padRet = -1;
 static uintptr_t gameAlloc(size_t bytes) {   // a block the game's allocator owns, at least `bytes` long
     if (!bytes) return 0;
@@ -244,7 +252,7 @@ static void restore(uintptr_t v, const TArr& cur, std::vector<Part>& add) {
         p.sv.clear(); for (auto& w : p.s) p.sv.push_back({w.c_str(), (int)w.size() + 1, (int)w.size() + 1});
         TArr f{(uintptr_t)p.f.data(), (int)p.f.size(), (int)p.f.size()}, i{(uintptr_t)p.i.data(), (int)p.i.size(), (int)p.i.size()};
         TArr s{(uintptr_t)p.sv.data(), (int)p.sv.size(), (int)p.sv.size()}, vv{(uintptr_t)p.v.data(), (int)p.v.size() / 3, (int)p.v.size() / 3};
-        memcpy(e + eId, &p.id, 8); memcpy(e + eKey, &nm, 8);   // its own ID: an ID of 0 is refused (12-02) memcpy(e + eSlot, &p.slot, 2); memcpy(e + eDmg, &p.dmg, 4);
+        memcpy(e + eId, &p.id, 8); memcpy(e + eKey, &nm, 8); memcpy(e + eSlot, &p.slot, 2); memcpy(e + eDmg, &p.dmg, 4);   // its own ID: an ID of 0 is refused (12-02)
         memcpy(e + eF, &f, 16); memcpy(e + eI, &i, 16); memcpy(e + eS, &s, 16); memcpy(e + eV, &vv, 16);
     }
     struct { uintptr_t context; int index; uintptr_t ret; } q = {v, 0, 0};

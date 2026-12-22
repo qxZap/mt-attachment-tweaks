@@ -2,16 +2,17 @@
 // the user the same day, kept through a save and reload; raised to 100 at their request).
 //
 // The cap is the slot enum: EMTVehiclePartSlot has Attachment0..19 (217..236), then AttachmentMax and the horn /
-// hitch / beeper slots (238..240), so new slots cannot sit next to the old ones. They go at the end:
-// Attachment20..99 = 242..321, _MAX 322. Slots are uint16 everywhere (tables, Net_Parts, RPCs), so they fit.
+// hitch / beeper / siren slots (238..241; Siren is new in 0.7.21), so new slots cannot sit next to the old ones. They
+// go at the end: Attachment20..99 = 243..322, _MAX 323 (on 0.7.20 they were 242..321). Slots are uint16 everywhere
+// (tables, Net_Parts, RPCs), so they fit. Saves store slots by name, so the move is invisible to them.
 //
 //   1. The enum's Names array (UEnum+0x40, TPair<FName,int64>) gets the 20 names, in a block the game's allocator
 //      owns (an FString RightPad builds), before a save loads: a save stores the slot by name.
 //   2. The game asks "is this an attachment slot" as (slot - 217) <= 19, inlined 23 times (found by scanning for
 //      cmp r16,0x13 after a subtract of 217). Each compare + branch becomes a jump to a stub by the exe that also
-//      takes 242..321. The subtracted value is dead after every one of them (checked), so only the branch matters.
+//      takes FIRST..FIRST+79. The subtracted value is dead after every one of them (checked), so only the branch matters.
 //   3. Four loops walk Attachment0..AttachmentMax (the free-slot finder, the garage's attachment list, its first
-//      attachment, one more): at 237 they jump to 242 and run to 322.
+//      attachment, one more): at 237 they jump to FIRST and run to FIRST + EXTRA.
 // Every site is found by a byte pattern and its shape checked before anything is written; if one site is missing or
 // ambiguous, nothing is patched (the game keeps its 20) and the log says so.
 // shortcut: 100 slots in single player and when hosting; on someone else's server the enum goes back to 20 (setFull,
@@ -28,25 +29,26 @@ namespace attslots {
 using namespace mt;
 
 struct FStr { const wchar_t* data; int num, max; };
-static const int FIRST = 242, EXTRA = 80;
+static const int MAXV = 242;            // vanilla EMTVehiclePartSlot_MAX (0.7.21, read from the exe's reflection table); also its index
+static const int FIRST = MAXV + 1, EXTRA = 80;
 static_assert(FIRST + EXTRA - 1 - 217 <= 127, "the stubs compare slot - 217 as a signed byte");
 
 // Each site is found by a pattern (jump and RIP displacements wildcarded) that matched exactly once in the
-// 2026-11-16 exe, at an offset into it. A check's pattern starts at the mov of 217 when it is close, else at the
+// 2026-11-16 exe (re-derived for 0.7.21 on 2026-12-22 where marked), at an offset into it. A check's pattern starts at the mov of 217 when it is close, else at the
 // subtract, so it can only match a real attachment check. Branch targets are read from the live bytes. After a game
 // update: if any pattern does not match exactly once, nothing is patched; tools/attachment_slot_sigs.py finds the sites again and prints new patterns.
 struct Site { const char* sig; int off; };
 static const Site CHECKS[] = {
     {"B8 D9 00 00 00 F3 0F 10 0D ?? ?? ?? ?? 0F B7 D5 66 2B D0 0F 1F 80 00 00 00 00 66 83 FA 13 77 ??", 26},  // 2026-11-16 exe+550fe00
-    {"66 41 2B C7 66 83 F8 13 0F 87 ?? ?? ?? ??", 4},  // 2026-11-16 exe+557ff17
+    {"0F B7 C3 66 41 2B C6 66 83 F8 13 0F 87 ?? ?? ?? ?? 48 8B 4D", 7},  // 0.7.21 exe+5b58cef (2026-11-16 exe+557ff17)
     {"66 41 2B C6 66 83 F8 13 0F 87 ?? ?? ?? ?? 85 C9 0F 84 ?? ?? ?? ??", 4},  // 2026-11-16 exe+558fd96
     {"B9 D9 00 00 00 44 0F B7 C5 66 44 2B C1 66 41 83 F8 13 77 ??", 13},  // 2026-11-16 exe+5691ca7
-    {"B9 D9 00 00 00 66 2B C1 66 83 F8 13 0F 87 ?? ?? ?? ??", 8},  // 2026-11-16 exe+56a6377
+    {"B9 D9 00 00 00 66 2B C1 66 83 F8 13 0F 87 ?? ?? ?? ?? 48 8B CF E8", 8},  // 0.7.21 exe+5c7d927 (2026-11-16 exe+56a6377)
     {"66 41 2B C6 66 83 F8 13 0F 87 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? BA 01 00 00 00", 4},  // 2026-11-16 exe+57d7b60
     {"B9 D9 00 00 00 0F B7 C2 66 2B C1 66 83 F8 13 0F 86 ?? ?? ?? ??", 11},  // 2026-11-16 exe+5915e54
     {"B8 D9 00 00 00 45 0F B7 EE 66 44 2B E8 66 41 83 FD 13 77 ??", 13},  // 2026-11-16 exe+5928ac4
     {"41 B8 D9 00 00 00 0F B7 C2 66 41 2B C0 66 83 F8 13 76 ??", 13},  // 2026-11-16 exe+5937722
-    {"66 2B C7 66 83 F8 13 0F 86 ?? ?? ?? ??", 3},  // 2026-11-16 exe+5940398
+    {"0F B7 03 66 41 2B C7 66 83 F8 13 0F 86 ?? ?? ?? ??", 7},  // 0.7.21 exe+5f73da7 (2026-11-16 exe+5940398)
     {"BA D9 00 00 00 0F B7 C1 66 2B C2 66 83 F8 13 76 ??", 11},  // 2026-11-16 exe+5abb19f
     {"B9 D9 00 00 00 0F B7 C2 66 2B C1 4D 8B F1 44 0F B7 E2 66 83 F8 13 0F 87 ?? ?? ?? ??", 18},  // 2026-11-16 exe+5ad7c04
     {"B9 D9 00 00 00 0F B7 C2 66 2B C1 66 83 F8 13 0F 87 ?? ?? ?? ??", 11},  // 2026-11-16 exe+5ad84a1
@@ -54,12 +56,12 @@ static const Site CHECKS[] = {
     {"B9 D9 00 00 00 49 8B E9 66 2B C1 4D 8B F0 0F B7 FA 66 83 F8 13 0F 87 ?? ?? ?? ??", 17},  // 2026-11-16 exe+5ae85e4
     {"B8 D9 00 00 00 48 8B 4F 38 44 0F B7 D3 66 44 2B D0 66 41 83 FA 13 76 ??", 17},  // 2026-11-16 exe+5ae8ca8
     {"B8 D9 00 00 00 0F B7 EB 66 2B E8 66 83 FD 13 77 ??", 11},  // 2026-11-16 exe+5af10fa
-    {"BA D9 00 00 00 0F B7 CF 66 2B CA 66 83 F9 13 77 ??", 11},  // 2026-11-16 exe+5af588b
+    {"BA D9 00 00 00 0F B7 CE 66 2B CA 66 83 F9 13 77 ??", 11},  // 0.7.21 exe+61ae18c (2026-11-16 exe+5af588b)
     {"B8 D9 00 00 00 66 44 2B C0 66 41 83 F8 13 0F 87 ?? ?? ?? ??", 9},  // 2026-11-16 exe+5af8803
     {"B9 D9 00 00 00 66 44 2B C1 66 41 83 F8 13 77 ??", 9},  // 2026-11-16 exe+5b45187
     {"66 2B C6 66 83 F8 13 77 ??", 3},  // 2026-11-16 exe+5b452d1
     {"66 41 2B C5 66 83 F8 13 77 ??", 4},  // 2026-11-16 exe+5b453cc
-    {"D9 00 00 00 66 2B C1 66 83 F8 13 77 ??", 7},  // 2026-11-16 exe+5b48501
+    {"FF D2 B9 D9 00 00 00 66 2B C1 66 83 F8 13 0F 87 ?? ?? ?? ?? 48 85 FF", 10},  // 0.7.21 exe+6206571 (2026-11-16 exe+5b48501)
 };
 // inc reg (+ inc r15 at one), cmp reg,0xed, jl top / jge out
 static const Site LOOPS[] = {
@@ -68,7 +70,7 @@ static const Site LOOPS[] = {
     {"FF C3 81 FB ED 00 00 00 7C ??", 0},  // 2026-11-16 exe+5aaa40d
     {"FF C7 81 FF ED 00 00 00 7D ??", 0},  // 2026-11-16 exe+558fd25 (free-slot finder)
 };
-// The garage list labels an attachment "#%d" with slot - 216 (lea r8d,[rdi-0xd8]): 242 would read #26.
+// The garage list labels an attachment "#%d" with slot - 216 (lea r8d,[rdi-0xd8]): 243 would read #27.
 static const Site LABEL = {"44 8D 87 28 FF FF FF", 0};
 static const uint8_t LABEL_BYTES[] = {0x44, 0x8D, 0x87, 0x28, 0xFF, 0xFF, 0xFF};
 
@@ -164,8 +166,14 @@ static int patchCode() {
     pats.push_back(LABEL.sig);
     auto hits = scan(pats);
     int nc = (int)(sizeof CHECKS / sizeof *CHECKS), nl = (int)(sizeof LOOPS / sizeof *LOOPS);
-    for (int k = 0; k < (int)hits.size(); k++)
-        if (hits[k].size() != 1) { MT_LOG("attachment slots: pattern %d matched %d times, not once -- nothing patched (a game update? new patterns needed)", k, (int)hits[k].size()); return 0; }
+    int bad = 0;   // every site is logged, so one launch shows all that moved
+    for (int k = 0; k < (int)hits.size(); k++) {
+        const char* kind = k < nc ? "check" : k < nc + nl ? "loop" : "label";
+        int idx = k < nc ? k : k < nc + nl ? k - nc : 0;
+        if (hits[k].size() == 1) MT_LOG("attachment slots: %s %d at exe+%llx", kind, idx, (unsigned long long)(hits[k][0] - mb));
+        else { MT_LOG("attachment slots: %s %d matched %d times, not once", kind, idx, (int)hits[k].size()); bad++; }
+    }
+    if (bad) { MT_LOG("attachment slots: %d sites not found -- nothing patched (a game update? new patterns needed)", bad); return 0; }
     std::vector<Check> checks(nc); std::vector<LoopSite> loops(nl);
     for (int k = 0; k < nc; k++) if (!readCheck(hits[k][0] + CHECKS[k].off, checks[k])) { MT_LOG("attachment slots: check %d is not a slot check -- nothing patched", k); return 0; }
     for (int k = 0; k < nl; k++) if (!readLoop(hits[nc + k][0] + LOOPS[k].off, loops[k])) { MT_LOG("attachment slots: loop %d is not a slot loop -- nothing patched", k); return 0; }
@@ -181,7 +189,7 @@ static int patchCode() {
         uint8_t* stub = e.p;
         auto lo = cmp; lo.back() = (uint8_t)(FIRST - 217); auto hi = cmp; hi.back() = (uint8_t)(FIRST + EXTRA - 1 - 217);
         e.raw(cmp); e.jccAbs(CC_BE, in);        // 217..236 as before
-        e.raw(lo); e.jccAbs(CC_B, out);         // 237..241: not an attachment
+        e.raw(lo); e.jccAbs(CC_B, out);         // 237..242: not an attachment
         e.raw(hi); e.jccAbs(CC_A, out);         // past the last new slot
         e.jmpAbs(in);
         if (jumpTo(at, c.len, stub)) n++;
@@ -193,19 +201,19 @@ static int patchCode() {
         e.b({0xFF, (uint8_t)(0xC0 | r)});                         // inc reg32
         if (l.r15) e.b({0x49, 0xFF, 0xC7});                       // inc r15
         e.b({0x81, (uint8_t)(0xF8 | r), 0xED, 0, 0, 0});          // cmp reg, 237
-        e.b({0x75, (uint8_t)(l.r15 ? 11 : 5)});                   // jne over the jump to 242
-        e.b({(uint8_t)(0xB8 | r), FIRST, 0, 0, 0});               // mov reg, 242
-        if (l.r15) e.b({0x41, 0xBF, FIRST, 0, 0, 0});             // mov r15d, 242
-        e.b({0x81, (uint8_t)(0xF8 | r)}); int32_t end = FIRST + EXTRA; memcpy(e.p, &end, 4); e.p += 4;   // cmp reg, 322
+        e.b({0x75, (uint8_t)(l.r15 ? 11 : 5)});                   // jne over the jump to FIRST
+        e.b({(uint8_t)(0xB8 | r), FIRST, 0, 0, 0});               // mov reg, FIRST
+        if (l.r15) e.b({0x41, 0xBF, FIRST, 0, 0, 0});             // mov r15d, FIRST
+        e.b({0x81, (uint8_t)(0xF8 | r)}); int32_t end = FIRST + EXTRA; memcpy(e.p, &end, 4); e.p += 4;   // cmp reg, FIRST + EXTRA
         e.jccAbs(l.isJl ? CC_L : CC_GE, l.target); e.jmpAbs(l.next);
         if (jumpTo(at, l.len, stub)) n++;
     }
-    {   // the label: slot - 216, and 5 less from 242 on, so the new ones read #21..#100
+    {   // the label: slot - 216, and FIRST - 237 less from FIRST on, so the new ones read #21..#100
         uint8_t* stub = e.p;
         e.raw(std::vector<uint8_t>(LABEL_BYTES, LABEL_BYTES + 7));                                   // lea r8d,[rdi-0xd8]
-        e.b({0x81, 0xFF, FIRST, 0, 0, 0});                         // cmp edi, 242
+        e.b({0x81, 0xFF, FIRST, 0, 0, 0});                         // cmp edi, FIRST
         e.b({0x72, 4});                                            // jb over
-        e.b({0x41, 0x83, 0xE8, FIRST - 237});                      // sub r8d, 5
+        e.b({0x41, 0x83, 0xE8, FIRST - 237});                      // sub r8d, FIRST - 237
         e.jmpAbs(label + 7);
         if (jumpTo(label, 7, stub)) n++;
     }
@@ -214,8 +222,8 @@ static int patchCode() {
 }
 
 // 2026-12-01: joining someone else's server lost the connection in the loading screen. Every part slot is replicated
-// as an EnumProperty of this enum, and the engine sends one with CeilLogTwo(max value) bits: 8 for vanilla's 241, 9 for
-// our 322, so from the first vehicle on the client read the server's stream out of step. While this client is
+// as an EnumProperty of this enum, and the engine sends one with CeilLogTwo(max value) bits: 8 for vanilla's 242, 9 for
+// our 323, so from the first vehicle on the client read the server's stream out of step. While this client is
 // connected to a server (a net driver holding a ServerConnection; the connection's CleanUp clears it on leaving), the
 // enum is put back as vanilla has it, 20 slots; out of it, 100 again. A save only loads outside a server, so it always
 // sees the 100 names. The same while hosting with anyone joined (the wire must match theirs), automatic, no setting.
@@ -226,7 +234,7 @@ static void setFull(bool full) {   // any thread: two writes, each order keeps e
     if (!g_en || !g_newData || full == g_full) return;
     if (!full) {
         int32_t keep[2] = {g_old[0], g_new[1]};
-        wr(g_en + 0x48, keep, 8);                                   // first 242 of the new block: max 242, 8 bits
+        wr(g_en + 0x48, keep, 8);                                   // first MAXV + 1 of the new block: max MAXV, 8 bits
         wr(g_en + 0x40, &g_oldData, 8);
         wr(g_en + 0x48, g_old, 8);
     } else {
@@ -248,8 +256,8 @@ static void extendEnum(void*) {
     uintptr_t cdo = api->find_object("KismetStringLibrary", "Default__KismetStringLibrary", "/Script/Engine");
     if (!en || !fToName || !fPad || !cdo) { MT_LOG("attachment slots: enum not found (%d %d %d %d)", !!en, !!fToName, !!fPad, !!cdo); return; }
     uintptr_t data = get<uintptr_t>(en + 0x40); int num = get<int32_t>(en + 0x48);
-    if (num != 242 || get<int64_t>(data + 241 * 16 + 8) != 241 || fname(data + 236 * 16) != "EMTVehiclePartSlot::Attachment19") { MT_LOG("attachment slots: enum not the layout this was written for (num %d) -- left alone", num); stash::backupSaves("the slots could not be extended"); return; }
-    int total = 241 + EXTRA + 1;                                   // the old entries without _MAX, the new ones, _MAX
+    if (num != MAXV + 1 || get<int64_t>(data + MAXV * 16 + 8) != MAXV || fname(data + 236 * 16) != "EMTVehiclePartSlot::Attachment19") { MT_LOG("attachment slots: enum not the layout this was written for (num %d) -- left alone", num); stash::backupSaves("the slots could not be extended"); return; }
+    int total = MAXV + EXTRA + 1;                                  // the old entries without _MAX, the new ones, _MAX
     // A block the game's allocator owns: the buffer of a padded FString it builds, dropped, not freed.
     unsigned char b[0x40] = {0};
     FStr none{L"", 1, 1};
@@ -259,25 +267,25 @@ static void extendEnum(void*) {
     uintptr_t nd = get<uintptr_t>((uintptr_t)b + off(fPad, "ReturnValue"));
     if (!nd || get<int32_t>((uintptr_t)b + off(fPad, "ReturnValue") + 12) * 2 < total * 16) { MT_LOG("attachment slots: enum no block from the game"); return; }
     std::vector<uint8_t> all((size_t)total * 16);
-    rd(data, all.data(), 241 * 16);                                 // everything up to _MAX
+    rd(data, all.data(), MAXV * 16);                                // everything up to _MAX
     for (int i = 0; i < EXTRA; i++) {
         std::wstring s = L"EMTVehiclePartSlot::Attachment" + std::to_wstring(20 + i);
         unsigned char p[0x40] = {0};
         FStr t{s.c_str(), (int)s.size() + 1, (int)s.size() + 1};
         memcpy(p + off(fToName, "InString"), &t, sizeof t);
         api->process_event(cdo, fToName, p);
-        memcpy(&all[(241 + i) * 16], p + off(fToName, "ReturnValue"), 8);
-        int64_t v = FIRST + i; memcpy(&all[(241 + i) * 16 + 8], &v, 8);
+        memcpy(&all[(MAXV + i) * 16], p + off(fToName, "ReturnValue"), 8);
+        int64_t v = FIRST + i; memcpy(&all[(MAXV + i) * 16 + 8], &v, 8);
     }
-    rd(data + 241 * 16, &all[(241 + EXTRA) * 16], 8);              // _MAX keeps its name
-    int64_t mx = FIRST + EXTRA; memcpy(&all[(241 + EXTRA) * 16 + 8], &mx, 8);
+    rd(data + MAXV * 16, &all[(MAXV + EXTRA) * 16], 8);              // _MAX keeps its name
+    int64_t mx = FIRST + EXTRA; memcpy(&all[(MAXV + EXTRA) * 16 + 8], &mx, 8);
     wr(nd, all.data(), all.size());
     rd(en + 0x48, g_old, 8); g_oldData = data;                      // vanilla's, for setFull
     wr(en + 0x40, &nd, 8);                                          // then the pointer, then count and capacity together
     int32_t nm[2] = {total, total}; wr(en + 0x48, nm, 8);
     g_new[0] = g_new[1] = total; g_newData = nd; g_en = en;
-    MT_LOG("attachment slots: enum %d entries, %s = %lld .. %s = %lld, %s = %lld", total, fname(nd + 241 * 16).c_str(), get<int64_t>(nd + 241 * 16 + 8),
-           fname(nd + (240 + EXTRA) * 16).c_str(), get<int64_t>(nd + (240 + EXTRA) * 16 + 8), fname(nd + (241 + EXTRA) * 16).c_str(), get<int64_t>(nd + (241 + EXTRA) * 16 + 8));
+    MT_LOG("attachment slots: enum %d entries, %s = %lld .. %s = %lld, %s = %lld", total, fname(nd + MAXV * 16).c_str(), get<int64_t>(nd + MAXV * 16 + 8),
+           fname(nd + (MAXV - 1 + EXTRA) * 16).c_str(), get<int64_t>(nd + (MAXV - 1 + EXTRA) * 16 + 8), fname(nd + (MAXV + EXTRA) * 16).c_str(), get<int64_t>(nd + (MAXV + EXTRA) * 16 + 8));
 }
 
 static DWORD WINAPI slotsRun(LPVOID) {
