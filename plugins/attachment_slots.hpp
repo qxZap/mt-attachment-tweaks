@@ -15,8 +15,8 @@
 //      attachment, one more): at 237 they jump to FIRST and run to FIRST + EXTRA.
 // Every site is found by a byte pattern and its shape checked before anything is written; if one site is missing or
 // ambiguous, nothing is patched (the game keeps its 20) and the log says so.
-// shortcut: 100 slots in single player and when hosting; on someone else's server the enum goes back to 20 (setFull,
-// below), since its wire size has to match the server's. Players joining YOUR session need this plugin too.
+// shortcut: 100 slots in single player and when hosting; on someone else's server 33 (setFull, below),
+// since the wire size has to match the server's. Players joining YOUR session need this plugin too.
 #pragma once
 #include <windows.h>
 #include <string>
@@ -31,6 +31,7 @@ using namespace mt;
 struct FStr { const wchar_t* data; int num, max; };
 static const int MAXV = 242;            // vanilla EMTVehiclePartSlot_MAX (0.7.21, read from the exe's reflection table); also its index
 static const int FIRST = MAXV + 1, EXTRA = 80;
+static_assert(FIRST + EXTRA > 256 && FIRST + EXTRA < 512, "setFull swaps only the low byte of the finder's end");
 static_assert(FIRST + EXTRA - 1 - 217 <= 127, "the stubs compare slot - 217 as a signed byte");
 
 // Each site is found by a pattern (jump and RIP displacements wildcarded) that matched exactly once in the
@@ -135,6 +136,12 @@ static bool readLoop(uintptr_t at, LoopSite& l) {
     return true;
 }
 
+// UEnum::GetMaxEnumValue, whole start of it: movsxd rax,[rcx+48]; test eax,eax; jne; ... (12-26 exe+1b291f0)
+static const char* MAX_SIG = "48 63 41 48 85 C0 75 03 33 C0 C3 F6 41 51 01 4C 8B C8 4C 8B 41 40 74 3A";
+static volatile uintptr_t g_wireEnum;   // the slot enum while others are in the session: its max then reads vanilla's
+static bool g_maxHook;
+static uint8_t* g_finderEnd;            // the free-slot finder's last slot + 1 (low byte: 0x43 = 323, 0x00 = 256)
+
 // Code by the exe (a rel32 jump reaches +-2 GB).
 static uint8_t* g_code; static size_t g_used;
 static uint8_t* nearBlock(uintptr_t base) {
@@ -164,7 +171,9 @@ static int patchCode() {
     for (auto& c : CHECKS) pats.push_back(c.sig);
     for (auto& l : LOOPS) pats.push_back(l.sig);
     pats.push_back(LABEL.sig);
+    pats.push_back(MAX_SIG);
     auto hits = scan(pats);
+    auto maxHits = hits.back(); hits.pop_back();   // not one of the sites that must all be there: see setFull
     int nc = (int)(sizeof CHECKS / sizeof *CHECKS), nl = (int)(sizeof LOOPS / sizeof *LOOPS);
     int bad = 0;   // every site is logged, so one launch shows all that moved
     for (int k = 0; k < (int)hits.size(); k++) {
@@ -204,7 +213,9 @@ static int patchCode() {
         e.b({0x75, (uint8_t)(l.r15 ? 11 : 5)});                   // jne over the jump to FIRST
         e.b({(uint8_t)(0xB8 | r), FIRST, 0, 0, 0});               // mov reg, FIRST
         if (l.r15) e.b({0x41, 0xBF, FIRST, 0, 0, 0});             // mov r15d, FIRST
-        e.b({0x81, (uint8_t)(0xF8 | r)}); int32_t end = FIRST + EXTRA; memcpy(e.p, &end, 4); e.p += 4;   // cmp reg, FIRST + EXTRA
+        e.b({0x81, (uint8_t)(0xF8 | r)}); int32_t end = FIRST + EXTRA; memcpy(e.p, &end, 4);   // cmp reg, FIRST + EXTRA
+        if (&l == &loops.back()) g_finderEnd = e.p;
+        e.p += 4;
         e.jccAbs(l.isJl ? CC_L : CC_GE, l.target); e.jmpAbs(l.next);
         if (jumpTo(at, l.len, stub)) n++;
     }
@@ -217,6 +228,17 @@ static int patchCode() {
         e.jmpAbs(label + 7);
         if (jumpTo(label, 7, stub)) n++;
     }
+    if (maxHits.size() == 1) {   // the enum's max: vanilla's for g_wireEnum
+        uintptr_t at = maxHits[0], var = (uintptr_t)&g_wireEnum;
+        uint8_t* stub = e.p;
+        e.b({0x48, 0xB8}); memcpy(e.p, &var, 8); e.p += 8;         // mov rax, &g_wireEnum
+        e.b({0x48, 0x3B, 0x08, 0x75, 6});                          // cmp rcx, [rax]; jne over
+        e.b({0xB8, MAXV, 0, 0, 0, 0xC3});                          // mov eax, MAXV; ret
+        e.b({0x48, 0x63, 0x41, 0x48, 0x85, 0xC0});                 // the 6 bytes the jump replaces
+        e.jmpAbs(at + 6);
+        g_maxHook = jumpTo(at, 6, stub);
+    }
+    MT_LOG("attachment slots: network width %s", g_maxHook ? "held at the game's own" : "function not found -- 20 slots while others are in the session");
     FlushInstructionCache(GetCurrentProcess(), g_code, e.p - g_code);
     return n;
 }
@@ -225,13 +247,25 @@ static int patchCode() {
 // as an EnumProperty of this enum, and the engine sends one with CeilLogTwo(max value) bits: 8 for vanilla's 242, 9 for
 // our 323, so from the first vehicle on the client read the server's stream out of step. While this client is
 // connected to a server (a net driver holding a ServerConnection; the connection's CleanUp clears it on leaving), the
-// enum is put back as vanilla has it, 20 slots; out of it, 100 again. A save only loads outside a server, so it always
-// sees the 100 names. The same while hosting with anyone joined (the wire must match theirs), automatic, no setting.
+// enum is put back as vanilla has it, 20 slots; out of it, 100 again. The same while hosting with anyone joined (the
+// wire must match theirs), automatic, no setting.
+// 2026-12-26: a save written on a server lost every attachment past the 20th that way (it stores the slot's name, and the
+// names were gone). Now the names stay and only the enum's max, which the width comes from, reads vanilla's. 8 bits carry
+// slots up to 255, so the free-slot finder stops there meanwhile: 33 attachments.
+// shortcut: a car that already has more than 33 still sends slots 256.. cut to 8 bits, as before.
+// The swap is only the fallback, for a game update that moves the function.
 static uintptr_t g_en, g_oldData, g_newData;
 static int32_t g_old[2], g_new[2];
 static volatile bool g_full = true;
 static void setFull(bool full) {   // any thread: two writes, each order keeps every state in between readable
     if (!g_en || !g_newData || full == g_full) return;
+    if (g_maxHook) {
+        g_wireEnum = full ? 0 : g_en;
+        *g_finderEnd = full ? (uint8_t)(FIRST + EXTRA) : 0;
+        g_full = full;
+        MT_LOG("attachment slots: %s", full ? "100 again (alone)" : "33 while others are in the session (sent the way the game's own 20 are), all names kept for saves");
+        return;
+    }
     if (!full) {
         int32_t keep[2] = {g_old[0], g_new[1]};
         wr(g_en + 0x48, keep, 8);                                   // first MAXV + 1 of the new block: max MAXV, 8 bits

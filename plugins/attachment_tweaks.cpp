@@ -1,6 +1,6 @@
 ﻿// Attachment Tweaks -- tools for any attachment, as plugins\mt_plugin_AttachmentTweaks.dll: per-section
 // light control, the placement clipboard, decals on attachments, Cinematic-only light shadows (attachment_decals.hpp)
-// and 100 attachments per vehicle instead of 20 (attachment_slots.hpp). Works on vanilla attachments; MoreAttachments' parts carry
+// 100 attachments per vehicle instead of 20 (attachment_slots.hpp) cargo on roof racks (attachment_cargo.hpp) and your own text on bus signs (attachment_signs.hpp). Works on vanilla attachments; MoreAttachments' parts carry
 // the labelled sections it drives, and neither needs the other.
 //
 // An attachment can carry several light controls (MTLightControl, MTLightControl1,
@@ -43,6 +43,7 @@
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "../include/typing.hpp"   // keys rest while the player types in the chat
 
 using namespace mt;
 
@@ -106,6 +107,7 @@ static int oTitleText = -1, oTitleBlock = -1;
 static int toolLabels;
 static std::map<uintptr_t, Fitted> fitted;  // actor -> state
 static std::map<uintptr_t, std::string> labelCache;  // FText data ptr -> label (Conv_TextToString leaks a string)
+static volatile bool g_client = false;   // on someone else's server
 static uintptr_t cNetDrv; static int oServerConn = -1, oClientConns = -1;   // attachment_slots.hpp setFull
 
 // 2026-12-01 (a player: "scaled down round lights disappear after I walk a few meters away"; fixed, tested). Not the draw distance:
@@ -231,7 +233,7 @@ static uintptr_t fGetPC, fSendCustom, stringCDO, fToName;
 static int oCustom = -1, cColors, cSlot, cColor, cSize, customSize, pSendVehicle, pSendCustom, pNameIn, pNameRet;
 
 static uint64_t nameOf(const char* text) {
-    wchar_t w[64];
+    wchar_t w[400];                                        // a sign's text is 330 of them at most
     swprintf_s(w, L"%hs", text);
     unsigned char p[0x40] = {0};
     struct { const wchar_t* data; int num, max; } s = {w, (int)wcslen(w) + 1, (int)wcslen(w) + 1};
@@ -267,6 +269,18 @@ static bool readCar(Fitted& f) {
         got = true;
     }
     return got;
+}
+
+static void sendCar(uintptr_t vehicle, void* list, int have) {
+    struct { uintptr_t context; int index; uintptr_t ret; } pc = {vehicle, 0, 0};
+    api->process_event(gameplayCDO, fGetPC, &pc);
+    if (!pc.ret) return;
+    unsigned char q[0x40] = {0};
+    memcpy(q + pSendVehicle, &vehicle, 8);
+    rd(vehicle + oCustom, q + pSendCustom, customSize);
+    struct { void* data; int num, max; } colors = {list, have, have};
+    memcpy(q + pSendCustom + cColors, &colors, sizeof colors);
+    api->process_event(pc.ret, fSendCustom, q);
 }
 
 // The list goes back whole: every other entry as it was (ECU Tuning's tune, Custom Plates' design,
@@ -306,15 +320,7 @@ static void writeCar(const Fitted& f) {
         memcpy(e + cColor, &color, 4);
         have++;
     }
-    struct { uintptr_t context; int index; uintptr_t ret; } pc = {f.vehicle, 0, 0};
-    api->process_event(gameplayCDO, fGetPC, &pc);
-    if (!pc.ret) return;
-    unsigned char q[0x40] = {0};
-    memcpy(q + pSendVehicle, &f.vehicle, 8);
-    rd(f.vehicle + oCustom, q + pSendCustom, customSize);
-    struct { void* data; int num, max; } colors = {list, have, have};
-    memcpy(q + pSendCustom + cColors, &colors, sizeof colors);
-    api->process_event(pc.ret, fSendCustom, q);
+    sendCar(f.vehicle, list, have);
     MT_LOG("%s: %d sections saved on the car", f.key.c_str(), (int)f.sec.size());
 }
 
@@ -647,6 +653,8 @@ static uintptr_t addTitle(uintptr_t window, uintptr_t box, const wchar_t* text) 
     if (!c.ret) return 0;
     struct { uintptr_t content, slot; } add = {c.ret, 0};
     api->process_event(box, fAddChild, &add);
+    float pad[4] = {0, 28, 0, 6};   // the sections stand apart (12-24, the user: "very hard to look at")
+    if (add.slot) api->process_event(add.slot, fPadding, pad);
     labelTitle(c.ret, text);
     return c.ret;
 }
@@ -655,6 +663,10 @@ static Ref refOf(uintptr_t o) { return {o ? get<int>(o + L().obj_index) : 0, o};
 #include "attachment_decals.hpp"
 #include "attachment_slots.hpp"
 #include "attachment_stash.hpp"
+namespace signs { static bool plainOn(uintptr_t car, uintptr_t comp); }
+#include "attachment_cargo.hpp"
+static int oAttParts = -1, oChildActor = -1;
+#include "attachment_signs.hpp"
 
 // ---- Attachments on attachments (2026-12-16, the user: "as long as meshes connect, no more red not allowed") ----
 // The placement window's tick marks a part invalid (red, Save greyed) unless one of its primitives touches one of the
@@ -664,7 +676,6 @@ static Ref refOf(uintptr_t o) { return {o ? get<int>(o + L().obj_index) : 0, o};
 // placed part's own components, and its touch test is unchanged: a part in mid-air stays red.
 using GetComps = void(__fastcall*)(uintptr_t actor, void* cls, void* arr);
 static GetComps compsOrig[2];
-static int oAttParts = -1, oChildActor = -1;
 static volatile bool attOn = true;  // [Placement] AttachToAttachments, read live (tickPlacement) to compare a spot both ways
 static void addAttached(GetComps orig, uintptr_t actor, void* cls, void* arr) {
     orig(actor, cls, arr);
@@ -758,13 +769,40 @@ static void addTools(uintptr_t window) {
     for (uintptr_t w : below) api->process_event(w, fRemove, nullptr);
     titles[0] = refOf(addTitle(window, box, kTitles[0]));
     for (int i = 0; i < 3; i++) tools[i] = refOf(addTool(window, box, kTools[i]));
+    signs::build(window, box);
     titles[1] = refOf(addTitle(window, box, kTitles[1]));
     for (uintptr_t w : below) {
         struct { uintptr_t content, slot; } add = {w, 0};
         api->process_event(box, fAddChild, &add);
+        float pad[4] = {w == options ? 10.f : 20.f, w == options ? 0.f : 40.f, w == options ? 10.f : 20.f, 20};   // Uninstall well apart
+        if (add.slot) api->process_event(add.slot, fPadding, pad);
     }
     toolsIn = window;
     toolLabels = 60;  // the button and the titles rewrite their text as they are built
+}
+
+// The game's lines for one part, lights then paint, come as one block: the first "Paint (..)" line gets a gap above it.
+// shortcut: goes by the English label, other languages keep the block; match the slot name when someone asks.
+static void spaceOut(uintptr_t options, int count) {
+    static const int oSlotOf = off(api->find_object("Class", "Widget", "/Script/UMG"), "Slot"), oPad = off(api->find_object("Class", "VerticalBoxSlot", "/Script/UMG"), "Padding");
+    static Ref spaced;
+    static int said;
+    bool lights = false;
+    for (int i = 0; i < count && i < 40; i++) {
+        struct { int index; uintptr_t ret; } at = {i, 0};
+        api->process_event(options, fChildAt, &at);
+        const std::string label = at.ret && api->is_a(classOf(at.ret), cBtn) ? toStr(at.ret + oBtnName) : "";
+        if (said < 12) { said++; MT_LOG("part option %d: %s \"%s\"", i, at.ret ? objName(classOf(at.ret)).c_str() : "-", label.c_str()); }
+        if (label.compare(0, 5, "Paint")) { lights = true; continue; }
+        const uintptr_t slot = oSlotOf >= 0 && oPad >= 0 ? get<uintptr_t>(at.ret + oSlotOf) : 0;
+        if (!lights || !slot || (alive(spaced) && spaced.ptr == at.ret)) return;
+        float pad[4];
+        if (!rd(slot + oPad, pad, sizeof pad)) return;
+        pad[1] += 28;
+        api->process_event(slot, fPadding, pad);
+        spaced = refOf(at.ret);
+        return;
+    }
 }
 
 static void tickPlacement() {
@@ -817,6 +855,7 @@ static void tickPlacement() {
         api->process_event(get<uintptr_t>(placing.ptr + oPlaceOptions), fChildCount, &options);
         uint8_t shown = options > 0 ? 4 : 1;  // ESlateVisibility: SelfHitTestInvisible, Collapsed
         api->process_event(titles[1].ptr, fSetVis, &shown);
+        spaceOut(get<uintptr_t>(placing.ptr + oPlaceOptions), options);
     }
 }
 
@@ -843,19 +882,24 @@ static void copyRows() {
         uintptr_t spin = rowSpin(placing.ptr, i);
         n += sprintf_s(text + n, sizeof text - n, " %g", spin ? get<float>(spin + oSpinValue) : 0.0f);
     }
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (size_t)n + 1);
+    std::wstring all(text, text + n), sign = signs::forCopy();
+    if (signs::copyPlain()) all += L" nolicense";
+    if (!sign.empty()) all += L" text=" + sign;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (all.size() + 1) * 2);
     if (!mem || !OpenClipboard(nullptr)) { if (mem) GlobalFree(mem); MT_LOG("clipboard busy, nothing copied"); return; }
-    memcpy(GlobalLock(mem), text, (size_t)n + 1);
+    memcpy(GlobalLock(mem), all.c_str(), (all.size() + 1) * 2);
     GlobalUnlock(mem);
     EmptyClipboard();
-    if (!SetClipboardData(CF_TEXT, mem)) GlobalFree(mem);
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
     CloseClipboard();
-    MT_LOG("copied: %s", text);
+    MT_LOG("copied: %s, %d characters of sign text", text, (int)sign.size());
 }
 
 static void pasteRows(bool mirror) {
     float v[7];
     bool got = false;
+    std::wstring sign;
+    bool plain = false;
     if (OpenClipboard(nullptr)) {
         if (HANDLE mem = GetClipboardData(CF_TEXT)) {
             if (const char* text = (const char*)GlobalLock(mem)) {
@@ -864,9 +908,18 @@ static void pasteRows(bool mirror) {
                 GlobalUnlock(mem);
             }
         }
+        if (HANDLE mem = got ? GetClipboardData(CF_UNICODETEXT) : nullptr) {
+            if (const wchar_t* text = (const wchar_t*)GlobalLock(mem)) {
+                const wchar_t *at = wcsstr(text, L" text="), *off = wcsstr(text, L" nolicense");
+                if (at) sign = at + 6;
+                plain = off && (!at || off < at);          // in the text itself it is only text
+                GlobalUnlock(mem);
+            }
+        }
         CloseClipboard();
     }
     if (!got) { MT_LOG("nothing to paste: the clipboard holds no COPY"); return; }
+    if (!sign.empty() || plain) signs::paste(sign, plain);
     if (mirror) { v[1] = -v[1]; v[3] = -v[3]; v[5] = -v[5]; }  // across the car: Y flips, and so do roll and yaw
     uintptr_t scale = get<uintptr_t>(placing.ptr + oPlaceScale);
     // Setting one rotation row can move the others (they are one rotation, read back), so the
@@ -897,6 +950,7 @@ static bool toolClick(const std::string& label) {
     if (label == "COPY") copyRows();
     else if (label == "PASTE") pasteRows(false);
     else if (label == "MIRROR") pasteRows(true);
+    else if (signs::click(label)) return true;
     else return false;
     return true;
 }
@@ -920,11 +974,13 @@ static void tick(void*) {
     farcull::pass();
     stash::pass(extras::cars, attslots::g_full && attslots::g_newData);
     tickPlacement();
+    signs::pass(now);
 
     SHORT ms = GetAsyncKeyState(VK_LBUTTON), es = GetAsyncKeyState(VK_RETURN);
-    bool mouse = (ms & 0x8000) != 0, enter = (es & 0x8000) != 0;
+    const bool typed = typing::busy();   // the Enter that sends a chat message is not a click
+    bool mouse = (ms & 0x8000) != 0, enter = typing::down(VK_RETURN);
     // the low bit: pressed since the last check, so a click shorter than a tick still counts
-    bool click = (mouse && !mouseWasDown) || (enter && !enterWasDown) || (!mouse && (ms & 1)) || (!enter && (es & 1));
+    bool click = (mouse && !mouseWasDown) || (enter && !enterWasDown) || (!mouse && (ms & 1)) || (!typed && !(es & 0x8000) && (es & 1));
     mouseWasDown = mouse; enterWasDown = enter;
     if (!click) return;
     for (auto& r : buttons) {
@@ -1063,6 +1119,7 @@ static DWORD WINAPI run(LPVOID) {
     extras::resolve(cVeh);
     farcull::resolve();
     stash::resolve(cVeh);
+    signs::resolve();
     cNetDrv = api->find_object("Class", "NetDriver", "/Script/Engine");
     oServerConn = cNetDrv ? off(cNetDrv, "ServerConnection") : -1;
     if (oServerConn < 0) { cNetDrv = 0; MT_LOG("attachment slots: net driver not found -- 100 slots everywhere, servers without this plugin will drop you"); }
@@ -1075,7 +1132,7 @@ static DWORD WINAPI run(LPVOID) {
             std::vector<Ref> b, l, pcs, pl, vs, cull;
             // anyone else in the session (a server connection: we are a client; client connections: we host): the
             // wire carries vanilla's 20 slots, whatever the others run, so nobody is dropped. Alone: 100.
-            bool onServer = false;
+            bool onServer = false, client = false;
             std::map<uintptr_t, std::vector<Ref>> ctls;
             std::map<uintptr_t, Ref> inters;
             for (int i = 0, n = api->num_objects(); i < n; i++) {
@@ -1089,13 +1146,14 @@ static DWORD WINAPI run(LPVOID) {
                 else if (api->is_a(k, cPC)) pcs.push_back({i, o});
                 else if (cPlace && api->is_a(k, cPlace)) pl.push_back({i, o});
                 else if (api->is_a(k, cVeh)) vs.push_back({i, o});
-                else if (cNetDrv && api->is_a(k, cNetDrv)) onServer = onServer || get<uintptr_t>(o + oServerConn) != 0 || (oClientConns >= 0 && get<int32_t>(o + oClientConns + 8) > 0);
+                else if (cNetDrv && api->is_a(k, cNetDrv)) client = client || get<uintptr_t>(o + oServerConn) != 0, onServer = onServer || get<uintptr_t>(o + oServerConn) != 0 || (oClientConns >= 0 && get<int32_t>(o + oClientConns + 8) > 0);
                 else if (farcull::wants(o, k)) cull.push_back({i, o});
             }
             std::lock_guard<std::mutex> g(lock);
             buttons.swap(b); lists.swap(l); controllers.swap(pcs); places.swap(pl); extras::cars.swap(vs);
             farcull::todo.swap(cull);
             if (cNetDrv) attslots::setFull(!onServer);
+            g_client = client;
             for (auto it = fitted.begin(); it != fitted.end();) it = alive(it->second.actor) ? std::next(it) : fitted.erase(it);
             for (auto& [actor, cs] : ctls) {
                 if (cs.size() < 2 || fitted.count(actor) || !inters.count(actor)) continue;
@@ -1122,6 +1180,7 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     MoveFileW((gameDir() + L"moretuning.ini").c_str(), (gameDir() + L"more_attachments.ini").c_str());
     if (iniDisabled(L"attachment_tweaks.ini")) return 0;
     attslots::start();   // before a save loads: it stores attachment slots by name
+    cargo::start();      // before a save loads: it puts the cargo back on the roof racks
     CloseHandle(CreateThread(nullptr, 0, run, nullptr, 0, nullptr));
     return 0;
 }
